@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f3ec">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Notre Cuisine</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div><div class="eyebrow">LE CARNET DE RECETTES PARTAGÉ</div><h1>Notre Cuisine <span>♡</span></h1></div>
+    <button id="addTop" class="primary">＋ Ajouter</button>
+  </header>
+  <main>
+    <section class="intro">
+      <p>Les recettes qu’on aime, à retrouver et à cuisiner ensemble.</p>
+      <div class="stats"><div><b id="recipeCount">0</b><small>recettes</small></div><div><b id="favoriteCount">0</b><small>favoris</small></div><div><b id="easyCount">0</b><small>faciles (1/5)</small></div></div>
+    </section>
+    <nav class="tabs" aria-label="Navigation">
+      <button class="tab active" data-tab="recipes">Recettes</button>
+      <button class="tab" data-tab="planning">Planning</button>
+      <button class="tab" data-tab="shopping">Courses</button>
+      <button class="tab" data-tab="shared">Partage</button>
+    </nav>
+    <section id="recipesView" class="view">
+      <div class="searchbar"><span>⌕</span><input id="search" placeholder="Nom, ingrédient… (ex. semoule)" aria-label="Rechercher une recette ou un ingrédient"></div>
+      <div class="filters">
+        <label>Catégorie<select id="categoryFilter"><option value="">Toutes</option><option>Entrée</option><option>Plat</option><option>Accompagnement</option><option>Apéritif</option><option> Dessert</option><option>Petit-déjeuner</option><option>Autre</option></select></label>
+        <label>Facilité<select id="difficultyFilter"><option value="">Toutes</option><option value="1">★☆☆☆☆ — Très facile</option><option value="2">★★☆☆☆ — Facile</option><option value="3">★★★☆☆ — Moyenne</option><option value="4">★★★★☆ — Difficile</option><option value="5">★★★★★ — Très difficile</option></select></label>
+      </div>
+      <div class="quickrow"><button class="chip" id="easyOnly">Recettes faciles (1/5)</button><button class="chip" id="favoritesOnly">♡ Favoris</button><button class="chip" id="clearFilters">Effacer les filtres</button></div>
+      <div class="section-heading"><h2>Toutes les recettes</h2><span id="resultCount"></span></div>
+      <div id="recipeGrid" class="grid"></div>
+      <div id="empty" class="empty hidden"><div>🥣</div><b>Aucune recette trouvée</b><p>Essaie un autre ingrédient ou ajuste les filtres.</p></div>
+    </section>
+    <section id="planningView" class="view hidden">
+      <div class="section-heading"><h2>Repas de la semaine</h2><button id="clearPlan" class="textbutton">Tout effacer</button></div>
+      <p class="muted">Choisis une recette et ajoute-la à un jour.</p>
+      <div id="weekPlan" class="plan-list"></div>
+    </section>
+    <section id="shoppingView" class="view hidden">
+      <div class="section-heading"><h2>Liste de courses</h2><button id="clearShopping" class="textbutton">Vider</button></div>
+      <p class="muted">Ajoute les ingrédients depuis une fiche recette ou saisis-les ici.</p>
+      <form id="shoppingForm" class="inlineform"><input id="shoppingInput" placeholder="Ajouter un article…" required><button class="primary">Ajouter</button></form>
+      <div id="shoppingList" class="shopping-list"></div>
+    </section>
+    <section id="sharedView" class="view hidden">
+      <div class="section-heading"><h2>Votre espace commun</h2></div>
+      <div class="notice"><b>Mode aperçu personnel</b><p>Cette première version enregistre les données sur cet appareil. Pour inviter plusieurs personnes et synchroniser les recettes entre leurs iPhone, il faudra connecter un espace partagé sécurisé (base de données + comptes membres).</p></div>
+      <div class="card"><h3>Prévu pour l’espace partagé</h3><ul><li>Invitation par e-mail</li><li>Recettes communes et modifications synchronisées</li><li>Nom de l’auteur et commentaires</li><li>Accès privé réservé aux membres</li></ul></div>
+      <div class="card"><h3>Sauvegarder vos recettes</h3><p class="muted">Exportez une copie JSON pour conserver vos données ou les transférer.</p><button id="exportData" class="secondary">Exporter mes données</button><label class="secondary filelabel">Importer une sauvegarde<input type="file" id="importData" accept="application/json"></label></div>
+    </section>
+  </main>
+  <dialog id="recipeDialog">
+    <form id="recipeForm" method="dialog">
+      <div class="dialoghead"><div><div class="eyebrow">VOTRE CARNET</div><h2 id="dialogTitle">Ajouter une recette</h2></div><button type="button" class="close" id="closeDialog">×</button></div>
+      <label>Nom de la recette<input id="rName" required placeholder="Ex. Couscous aux légumes"></label>
+      <div class="formrow"><label>Catégorie<select id="rCategory"><option>Entrée</option><option selected>Plat</option><option>Accompagnement</option><option>Apéritif</option><option>Dessert</option><option>Petit-déjeuner</option><option>Autre</option></select></label><label>Personnes<input id="rServings" type="number" min="1" value="4"></label></div>
+      <div class="formrow"><label>Préparation (min)<input id="rPrep" type="number" min="0" value="15"></label><label>Cuisson (min)<input id="rCook" type="number" min="0" value="25"></label></div>
+      <label>Facilité de la recette <span class="muted">(1 = très facile, 5 = très difficile)</span><select id="rDifficulty"><option value="1">1 — Très facile</option><option value="2">2 — Facile</option><option value="3" selected>3 — Moyenne</option><option value="4">4 — Difficile</option><option value="5">5 — Très difficile</option></select></label>
+      <label>Ingrédients <span class="muted">(un par ligne, avec quantité si possible)</span><textarea id="rIngredients" rows="5" required placeholder="200 g de semoule&#10;2 tomates&#10;1 oignon"></textarea></label>
+      <label>Préparation<textarea id="rSteps" rows="5" placeholder="Décris les étapes…"></textarea></label>
+      <label>Lien de la recette (facultatif)<input id="rUrl" type="url" placeholder="https://…"></label>
+      <label>Photo (facultatif)<input id="rPhoto" type="file" accept="image/*"></label>
+      <div class="dialogactions"><button type="button" class="secondary" id="cancelDialog">Annuler</button><button class="primary" id="saveRecipe">Enregistrer</button></div>
+    </form>
+  </dialog>
+  <dialog id="detailDialog"><div id="detailContent"></div></dialog>
+  <footer>Fait avec ♥ pour vos repas partagés</footer>
+  <script src="app.js"></script>
+</body>
+</html>
