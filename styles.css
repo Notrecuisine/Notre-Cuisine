@@ -1,4 +1,3 @@
-
 :root {
   --bg: #f7f3ec;
   --paper: #fffdf9;
@@ -532,17 +531,6 @@ footer {
   textarea {
     font-size: 16px;
   }
-
-  /* Images des recettes : format compact */
-  .recipe img,
-  .recipe-image,
-  .card img {
-    width: 100%;
-    max-width: 130px;
-    height: 110px;
-    object-fit: cover;
-    border-radius: 12px;
-  }
 }
 
 @media (max-width: 360px) {
@@ -563,5 +551,17 @@ footer {
 
   .stats b {
     font-size: 19px;
+  }
+}
+/* Images des recettes sur mobile */
+@media (max-width: 600px) {
+  .recipe img,
+  .recipe-image,
+  .card img {
+    width: 100%;
+    max-width: 130px;
+    height: 110px;
+    object-fit: cover;
+    border-radius: 12px;
   }
 }
