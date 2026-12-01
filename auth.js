@@ -3,57 +3,40 @@
   const SUPABASE_URL = "https://vnlcptjotucryhdvycxj.supabase.co";
   const SUPABASE_KEY = "sb_publishable_UIP3s3R-BeBoPf_wmm99qw_jGdJ0nOb";
 
-  // Initialisation immédiate de Supabase
+  if (!window.supabase) {
+    console.error("La bibliothèque Supabase n'a pas été chargée.");
+    return;
+  }
+
   const client = window.supabase.createClient(
     SUPABASE_URL,
     SUPABASE_KEY
   );
 
   window.notreCuisineSupabase = client;
-  window.notreCuisineContext = {
-    user: null,
-    householdId: null
-  };
+  window.notreCuisineSession = null;
 
-  let resolveReady;
+  // Fonction d'affichage disponible dès l'initialisation
+  let updateSessionDisplay = () => {};
 
-  window.notreCuisineReady = new Promise(resolve => {
-    resolveReady = resolve;
+  window.notreCuisineReady = client.auth.getSession().then(({ data, error }) => {
+    if (error) throw error;
+
+    window.notreCuisineSession = data.session;
+
+    return {
+      client,
+      session: data.session
+    };
   });
 
-  async function loadContext(session) {
-    const user = session?.user || null;
+  function notifySession(session) {
+    window.notreCuisineSession = session;
+    updateSessionDisplay(session);
 
-    if (!user) {
-      window.notreCuisineContext = {
-        user: null,
-        householdId: null
-      };
-      return window.notreCuisineContext;
-    }
-
-    const { data, error } = await client
-      .from("household_members")
-      .select("household_id")
-      .eq("user_id", user.id)
-      .limit(1)
-      .maybeSingle();
-
-    if (error) {
-      console.error("Erreur de récupération du foyer :", error);
-      window.notreCuisineContext = {
-        user,
-        householdId: null,
-        error: error.message
-      };
-    } else {
-      window.notreCuisineContext = {
-        user,
-        householdId: data?.household_id || null
-      };
-    }
-
-    return window.notreCuisineContext;
+    window.dispatchEvent(new CustomEvent("notrecuisine:session", {
+      detail: { session }
+    }));
   }
 
   function startAuth() {
@@ -62,6 +45,7 @@
 
     const panel = document.createElement("div");
     panel.className = "card";
+
     panel.innerHTML = `
       <h3>Connexion à votre espace</h3>
       <p id="authStatus" class="muted">Vérification de la connexion…</p>
@@ -83,14 +67,14 @@
     if (notice) sharedView.insertBefore(panel, notice);
     else sharedView.prepend(panel);
 
-    const status = document.getElementById("authStatus");
-    const form = document.getElementById("authForm");
-    const logout = document.getElementById("authLogout");
-    const email = document.getElementById("authEmail");
-    const password = document.getElementById("authPassword");
+    const status = panel.querySelector("#authStatus");
+    const form = panel.querySelector("#authForm");
+    const logout = panel.querySelector("#authLogout");
+    const email = panel.querySelector("#authEmail");
+    const password = panel.querySelector("#authPassword");
     const submit = form.querySelector('[type="submit"]');
 
-    function displaySession(session) {
+    updateSessionDisplay = session => {
       if (session?.user) {
         status.textContent = "Connecté : " + session.user.email;
         email.closest("label").hidden = true;
@@ -104,7 +88,7 @@
         submit.hidden = false;
         logout.hidden = true;
       }
-    }
+    };
 
     form.addEventListener("submit", async event => {
       event.preventDefault();
@@ -120,59 +104,39 @@
 
       if (error) {
         status.textContent = "Erreur : " + error.message;
-        return;
-      }
-
-      await loadContext(data.session);
-      resolveReady(window.notreCuisineContext);
-      displaySession(data.session);
-
-      if (!window.notreCuisineContext.householdId) {
-        status.textContent =
-          "Connecté, mais aucun foyer n'a été trouvé pour ce compte.";
+      } else {
+        password.value = "";
+        notifySession(data.session);
       }
     });
 
     logout.addEventListener("click", async () => {
+      status.textContent = "Déconnexion en cours…";
+
       const { error } = await client.auth.signOut();
 
       if (error) {
         status.textContent = "Erreur : " + error.message;
       } else {
         password.value = "";
-        window.notreCuisineContext = {
-          user: null,
-          householdId: null
-        };
-        displaySession(null);
+        notifySession(null);
       }
     });
 
-    client.auth.onAuthStateChange((_event, session) => {
-      displaySession(session);
-
-      Promise.resolve().then(async () => {
-        await loadContext(session);
+    window.notreCuisineReady
+      .then(({ session }) => updateSessionDisplay(session))
+      .catch(error => {
+        status.textContent = "Erreur de connexion : " + error.message;
       });
-    });
-
-    client.auth.getSession().then(async ({ data, error }) => {
-      if (error) {
-        status.textContent = "Erreur : " + error.message;
-        resolveReady(window.notreCuisineContext);
-        return;
-      }
-
-      await loadContext(data.session);
-      displaySession(data.session);
-      resolveReady(window.notreCuisineContext);
-
-      if (data.session && !window.notreCuisineContext.householdId) {
-        status.textContent =
-          "Connecté, mais aucun foyer n'a été trouvé pour ce compte.";
-      }
-    });
   }
 
-  startAuth();
+  client.auth.onAuthStateChange((_event, session) => {
+    notifySession(session);
+  });
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startAuth);
+  } else {
+    startAuth();
+  }
 })();
