@@ -77,9 +77,15 @@ function save() {
 let supabaseClient = null;
 let currentUser = null;
 let householdId = null;
+let syncChain = Promise.resolve();
+let refreshTimer = null;
 
-function checkSupabaseError(result, action) {
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isUuid = id => UUID_RE.test(String(id));
+
+function checkSupabaseError(result, action, ignoreCodes = []) {
   if (result.error) {
+    if (ignoreCodes.includes(result.error.code)) return null;
     console.error(action, result.error);
     throw result.error;
   }
@@ -90,6 +96,18 @@ function showSyncError(error) {
   console.error("Erreur de synchronisation :", error);
   alert("La synchronisation avec Supabase a échoué. Vérifie ta connexion puis actualise la page. Détail : " + (error?.message || "erreur inconnue"));
 }
+
+// Toutes les opérations Supabase passent l'une après l'autre (pas de collisions).
+function runExclusive(task) {
+  const run = syncChain.then(task);
+  syncChain = run.catch(() => {});
+  return run;
+}
+
+// Liste des recettes que l'on sait déjà présentes sur Supabase.
+// Sert à distinguer "recette jamais envoyée" de "recette supprimée depuis l'autre téléphone".
+const loadSyncedIds = () => load("nc_synced_ids", []);
+const saveSyncedIds = ids => localStorage.setItem("nc_synced_ids", JSON.stringify(ids));
 
 async function initializeApp() {
   try {
@@ -120,20 +138,10 @@ async function initializeApp() {
     }
 
     householdId = memberships[0].household_id;
+    console.info("Foyer utilisé :", householdId);
 
-    const remoteResult = await supabaseClient
-      .from("recipes")
-      .select("*")
-      .eq("household_id", householdId)
-      .order("created_at", { ascending: true });
-    const remoteRecipes = checkSupabaseError(remoteResult, "Lecture des recettes");
-
-    if (!remoteRecipes.length) {
-      await migrateLocalRecipes();
-    } else {
-      await loadRemoteRecipes(remoteRecipes);
-    }
-
+    await runExclusive(refreshRecipes);
+    startLiveSync();
     render();
   } catch (error) {
     showSyncError(error);
@@ -142,70 +150,14 @@ async function initializeApp() {
   }
 }
 
-async function migrateLocalRecipes() {
-  const localRecipes = [...recipes];
-  const migrated = [];
+async function fetchRemoteRecipes() {
+  const remoteResult = await supabaseClient
+    .from("recipes")
+    .select("*")
+    .eq("household_id", householdId)
+    .order("created_at", { ascending: false });
+  const rows = checkSupabaseError(remoteResult, "Lecture des recettes") || [];
 
-  for (const oldRecipe of localRecipes) {
-    const id = crypto.randomUUID();
-    const payload = {
-      id,
-      household_id: householdId,
-      created_by: currentUser.id,
-      name: oldRecipe.name,
-      category: oldRecipe.category || "Plat",
-      description: oldRecipe.steps || "",
-      prep_minutes: Number(oldRecipe.prep) || 0,
-      cook_minutes: Number(oldRecipe.cook) || 0,
-      servings: Number(oldRecipe.servings) || 1,
-      difficulty: Number(oldRecipe.difficulty) || 3,
-      source_url: oldRecipe.url || null
-    };
-
-    const inserted = await supabaseClient.from("recipes").insert(payload).select("*").single();
-    checkSupabaseError(inserted, "Migration d'une recette");
-
-    if (oldRecipe.ingredients?.length) {
-      const ingredientRows = oldRecipe.ingredients.map((name, position) => ({
-        recipe_id: id,
-        ingredient_name: name,
-        position
-      }));
-      const ingredientInsert = await supabaseClient.from("recipe_ingredients").insert(ingredientRows);
-      checkSupabaseError(ingredientInsert, "Migration des ingrédients");
-    }
-
-    if (oldRecipe.favorite) {
-      const favoriteInsert = await supabaseClient.from("recipe_favorites").insert({
-        recipe_id: id,
-        user_id: currentUser.id
-      });
-      checkSupabaseError(favoriteInsert, "Migration des favoris");
-    }
-
-    if (oldRecipe.notes?.length) {
-      const noteRows = oldRecipe.notes.map(note => ({
-        recipe_id: id,
-        user_id: currentUser.id,
-        note,
-        rating: null
-      }));
-      const noteInsert = await supabaseClient.from("recipe_notes").insert(noteRows);
-      checkSupabaseError(noteInsert, "Migration des notes");
-    }
-
-    migrated.push({
-      ...oldRecipe,
-      id,
-      photo: ""
-    });
-  }
-
-  recipes = migrated;
-  save();
-}
-
-async function loadRemoteRecipes(rows) {
   const ids = rows.map(row => row.id);
   let ingredients = [];
   let favorites = [];
@@ -223,7 +175,7 @@ async function loadRemoteRecipes(rows) {
     notes = checkSupabaseError(noteResult, "Lecture des notes") || [];
   }
 
-  recipes = rows.map(row => ({
+  return rows.map(row => ({
     id: row.id,
     name: row.name || "",
     category: row.category || "Plat",
@@ -236,11 +188,73 @@ async function loadRemoteRecipes(rows) {
     favorite: favorites.some(item => item.recipe_id === row.id),
     notes: notes.filter(item => item.recipe_id === row.id).map(item => item.note),
     url: row.source_url || "",
-    // Les photos restent locales à ce stade : elles ne sont pas encore stockées dans Supabase.
     photo: ""
   }));
+}
 
+function isSampleRecipe(r) {
+  return !isUuid(r.id) && starter.some(s => s.id === r.id && s.name === r.name);
+}
+
+// Fusionne local et Supabase : envoie ce qui n'a jamais été envoyé, puis recharge tout.
+// Retourne true si la liste affichée a changé.
+async function refreshRecipes() {
+  let remote = await fetchRemoteRecipes();
+  const remoteIds = new Set(remote.map(r => r.id));
+  const known = new Set(loadSyncedIds());
+
+  const toPush = recipes.filter(r =>
+    !remoteIds.has(r.id) &&   // absente de Supabase
+    !known.has(r.id) &&       // et jamais synchronisée (sinon : supprimée depuis l'autre téléphone)
+    !isSampleRecipe(r)        // les recettes d'exemple ne sont pas envoyées
+  );
+
+  if (toPush.length) {
+    for (const r of toPush) {
+      if (!isUuid(r.id)) {
+        // Ancien identifiant non valide pour Supabase : on en génère un et on met à jour le planning.
+        const oldId = r.id;
+        r.id = crypto.randomUUID();
+        Object.keys(plan).forEach(d => { if (plan[d] === oldId) plan[d] = r.id; });
+      }
+    }
+    save();
+    for (const r of toPush) await pushNewRecipe(r);
+    remote = await fetchRemoteRecipes();
+  }
+
+  // Les photos restent locales à ce stade : on garde celles de cet appareil.
+  const photos = new Map(recipes.map(r => [r.id, r.photo]));
+  const next = remote.map(r => ({ ...r, photo: photos.get(r.id) || "" }));
+
+  const changed = JSON.stringify(next) !== JSON.stringify(recipes);
+  recipes = next;
+  saveSyncedIds(next.map(r => r.id));
   save();
+  return changed;
+}
+
+async function pushNewRecipe(recipe) {
+  await syncRecipeToSupabase(recipe, true);
+
+  if (recipe.favorite) {
+    const fav = await supabaseClient.from("recipe_favorites").insert({
+      recipe_id: recipe.id,
+      user_id: currentUser.id
+    });
+    checkSupabaseError(fav, "Migration des favoris", ["23505"]);
+  }
+
+  if (recipe.notes?.length) {
+    const noteRows = recipe.notes.map(note => ({
+      recipe_id: recipe.id,
+      user_id: currentUser.id,
+      note,
+      rating: null
+    }));
+    const noteInsert = await supabaseClient.from("recipe_notes").insert(noteRows);
+    checkSupabaseError(noteInsert, "Migration des notes");
+  }
 }
 
 async function syncRecipeToSupabase(recipe, isNew) {
@@ -258,19 +272,30 @@ async function syncRecipeToSupabase(recipe, isNew) {
     updated_at: new Date().toISOString()
   };
 
-  let result;
+  let inserted = false;
   if (isNew) {
-    result = await supabaseClient.from("recipes").insert({
+    const result = await supabaseClient.from("recipes").insert({
       ...payload,
       id: recipe.id,
       household_id: householdId,
       created_by: currentUser.id
     });
-  } else {
-    result = await supabaseClient.from("recipes").update(payload)
-      .eq("id", recipe.id).eq("household_id", householdId);
+    if (result.error?.code === "23505") {
+      inserted = false; // existe déjà : on bascule sur une mise à jour
+    } else {
+      checkSupabaseError(result, "Enregistrement de la recette");
+      inserted = true;
+    }
   }
-  checkSupabaseError(result, "Enregistrement de la recette");
+
+  if (!inserted) {
+    const result = await supabaseClient.from("recipes").update(payload)
+      .eq("id", recipe.id).eq("household_id", householdId).select("id");
+    const rows = checkSupabaseError(result, "Mise à jour de la recette");
+    if (!rows || !rows.length) {
+      throw new Error("Modification refusée ou recette introuvable (vérifie les règles RLS de la table recipes).");
+    }
+  }
 
   const deleteIngredients = await supabaseClient.from("recipe_ingredients")
     .delete().eq("recipe_id", recipe.id);
@@ -294,7 +319,7 @@ async function syncFavoriteToSupabase(recipe) {
       recipe_id: recipe.id,
       user_id: currentUser.id
     });
-    checkSupabaseError(result, "Enregistrement du favori");
+    checkSupabaseError(result, "Enregistrement du favori", ["23505"]);
   } else {
     const result = await supabaseClient.from("recipe_favorites").delete()
       .eq("recipe_id", recipe.id).eq("user_id", currentUser.id);
@@ -318,6 +343,48 @@ async function deleteRecipeFromSupabase(recipeId) {
   const result = await supabaseClient.from("recipes").delete()
     .eq("id", recipeId).eq("household_id", householdId);
   checkSupabaseError(result, "Suppression de la recette");
+}
+
+// Pour lancer une opération d'écriture sans collision avec une actualisation.
+function queueSync(task) {
+  return runExclusive(task).catch(showSyncError);
+}
+
+// ---------- Actualisation automatique entre les deux téléphones ----------
+function scheduleRefresh(delay = 500) {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(backgroundRefresh, delay);
+}
+
+async function backgroundRefresh() {
+  if (!supabaseClient || !householdId) return;
+  if (document.hidden) return;
+  if (document.querySelector("dialog[open]")) return; // ne pas perturber une saisie en cours
+  try {
+    const changed = await runExclusive(refreshRecipes);
+    if (changed) render();
+  } catch (error) {
+    console.error("Actualisation impossible :", error);
+  }
+}
+
+function startLiveSync() {
+  // Au retour sur l'appli, au retour du réseau, puis toutes les 30 secondes.
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleRefresh(200); });
+  window.addEventListener("online", () => scheduleRefresh(200));
+  setInterval(backgroundRefresh, 30000);
+
+  // Temps réel (nécessite que Realtime soit activé sur les tables ; sinon l'actualisation ci-dessus suffit).
+  try {
+    supabaseClient
+      .channel("recettes-" + householdId)
+      .on("postgres_changes", { event: "*", schema: "public", table: "recipes" }, () => scheduleRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "recipe_ingredients" }, () => scheduleRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "recipe_favorites" }, () => scheduleRefresh())
+      .subscribe();
+  } catch (error) {
+    console.warn("Temps réel indisponible :", error);
+  }
 }
 // =================== FIN SYNCHRONISATION SUPABASE DES RECETTES ===================
 
@@ -512,7 +579,7 @@ function showDetail(r) {
     if (confirm("Supprimer cette recette ?")) {
       recipes = recipes.filter(x => x.id !== r.id);
       save();
-      deleteRecipeFromSupabase(r.id).catch(showSyncError);
+      queueSync(() => deleteRecipeFromSupabase(r.id));
       $("#detailDialog").close();
       render();
     }
@@ -526,7 +593,7 @@ function showDetail(r) {
       r.notes = r.notes || [];
       r.notes.push(v);
       save();
-      addNoteToSupabase(r, v).catch(showSyncError);
+      queueSync(() => addNoteToSupabase(r, v));
       showDetail(r);
     }
   };
@@ -586,7 +653,7 @@ $("#recipeForm").onsubmit = e => {
   }
 
   save();
-  syncRecipeToSupabase(r, !previous).catch(showSyncError);
+  queueSync(() => syncRecipeToSupabase(r, !previous));
   $("#recipeDialog").close();
   render();
 };
@@ -625,7 +692,7 @@ $("#recipeGrid").onclick = e => {
     if (r) {
       r.favorite = !r.favorite;
       save();
-      syncFavoriteToSupabase(r).catch(showSyncError);
+      queueSync(() => syncFavoriteToSupabase(r));
       render();
     }
 
@@ -752,6 +819,7 @@ $("#importData").onchange = e => {
       render();
 
       alert("Sauvegarde importée.");
+      scheduleRefresh(200); // envoie à Supabase les recettes importées qui n'y sont pas encore
     } catch {
       alert("Fichier de sauvegarde invalide.");
     }
