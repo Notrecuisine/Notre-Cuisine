@@ -61,15 +61,157 @@ function load(k, fallback) {
 let recipes = load("nc_recipes", starter);
 let shopping = load("nc_shopping", []);
 let plan = load("nc_plan", {});
+let sharedShopping = load("nc_shared_shopping", []);
+let sharedPlan = load("nc_shared_plan", {});
+let scopes = load("nc_scopes", { plan: "personal", shop: "personal" });
+let sharedReady = false;
 let favoritesOnly = false;
 let easyOnly = false;
 let editing = null;
 let photoData = "";
 
 function save() {
-  localStorage.setItem("nc_recipes", JSON.stringify(recipes));
-  localStorage.setItem("nc_shopping", JSON.stringify(shopping));
-  localStorage.setItem("nc_plan", JSON.stringify(plan));
+  try {
+    localStorage.setItem("nc_recipes", JSON.stringify(recipes));
+    localStorage.setItem("nc_shopping", JSON.stringify(shopping));
+    localStorage.setItem("nc_plan", JSON.stringify(plan));
+    localStorage.setItem("nc_shared_shopping", JSON.stringify(sharedShopping));
+    localStorage.setItem("nc_shared_plan", JSON.stringify(sharedPlan));
+  } catch (error) {
+    console.error("Sauvegarde locale impossible (stockage plein ?)", error);
+  }
+}
+
+// ===================== LISTE DE COURSES : ANALYSE DES INGRÉDIENTS =====================
+const UNIT_PATTERNS = [
+  [/^(kg|kilos?)(?=\s|$|[.,])/i, "kg"],
+  [/^(g|gr|grammes?)(?=\s|$|[.,])/i, "g"],
+  [/^ml(?=\s|$|[.,])/i, "ml"],
+  [/^cl(?=\s|$|[.,])/i, "cl"],
+  [/^dl(?=\s|$|[.,])/i, "dl"],
+  [/^(l|litres?)(?=\s|$|[.,])/i, "l"],
+  [/^(c\.?\s*à\s*s(?:oupe)?\.?|cuill?[eè]res?\s+à\s+soupe|cs|càs)(?=\s|$|[.,])/i, "c. à soupe"],
+  [/^(c\.?\s*à\s*c(?:afé)?\.?|cuill?[eè]res?\s+à\s+caf[eé]|cc|càc)(?=\s|$|[.,])/i, "c. à café"]
+];
+["boîte:bo[iî]tes?", "pot:pots?", "sachet:sachets?", "tranche:tranches?", "gousse:gousses?",
+ "pincée:pinc[ée]es?", "botte:bottes?", "bouquet:bouquets?", "verre:verres?", "tasse:tasses?",
+ "brique:briques?", "paquet:paquets?", "cube:cubes?", "feuille:feuilles?", "branche:branches?",
+ "poignée:poign[ée]es?"].forEach(def => {
+  const [name, pattern] = def.split(":");
+  UNIT_PATTERNS.push([new RegExp("^(?:" + pattern + ")(?=\\s|$|[.,])", "i"), name]);
+});
+
+const UNIT_BASE = { kg: ["g", 1000], l: ["ml", 1000], cl: ["ml", 10], dl: ["ml", 100] };
+const INVARIABLE_UNITS = new Set(["g", "kg", "ml", "cl", "dl", "l", "c. à soupe", "c. à café"]);
+
+function parseQty(str) {
+  const t = String(str).trim();
+  const frac = { "½": 0.5, "¼": 0.25, "¾": 0.75, "⅓": 1 / 3, "⅔": 2 / 3, "⅛": 0.125 };
+  if (frac[t] !== undefined) return frac[t];
+  let m = t.match(/^(\d+)\s+(\d+)\/(\d+)$/);
+  if (m) return +m[1] + m[2] / m[3];
+  m = t.match(/^(\d+)\/(\d+)$/);
+  if (m) return m[1] / m[2];
+  return parseFloat(t.replace(",", "."));
+}
+
+function normName(str) {
+  return String(str)
+    .toLowerCase()
+    .replace(/œ/g, "oe")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/^(?:(?:les|le|la|du|des|de)\s+|[ld]['’])/, "")
+    .split(/\s+/)
+    .map(w => w.replace(/[sx]$/, ""))
+    .join(" ")
+    .trim();
+}
+
+// "250 g de semoule" -> { item: "semoule", qty: 250, unit: "g", key: "g|semoul" }
+function parseIngredient(text) {
+  const original = String(text).trim();
+  let s = original.replace(/\s+/g, " ");
+  let qty = null;
+  let unit = "";
+  const m = s.match(/^(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?|[½¼¾⅓⅔⅛])\s*/);
+
+  if (m) {
+    qty = parseQty(m[1]);
+    s = s.slice(m[0].length);
+    for (const [re, u] of UNIT_PATTERNS) {
+      const mu = s.match(re);
+      if (mu) {
+        unit = u;
+        s = s.slice(mu[0].length).replace(/^\s*(?:de l['’]|d['’]|(?:de la|du|des|de)\s+)/i, "");
+        break;
+      }
+    }
+  }
+
+  const item = s.trim();
+  if (!m || !item || !Number.isFinite(qty)) {
+    return { item: original, qty: null, unit: "", key: "|" + normName(original) };
+  }
+
+  if (UNIT_BASE[unit]) {
+    const [base, factor] = UNIT_BASE[unit];
+    qty = qty * factor;
+    unit = base;
+  }
+  qty = Math.round(qty * 1000) / 1000;
+  return { item, qty, unit, key: unit + "|" + normName(item) };
+}
+
+function fmtNum(n) {
+  return Number(n.toFixed(2)).toString().replace(".", ",");
+}
+
+function formatItem(x) {
+  if (x.qty === null || x.qty === undefined) return x.item;
+  let q = x.qty;
+  let u = x.unit || "";
+  if (u === "g" && q >= 1000) { q /= 1000; u = "kg"; }
+  if (u === "ml" && q >= 1000) { q /= 1000; u = "l"; }
+  if (!u) return fmtNum(q) + " " + x.item;
+  const unitLabel = INVARIABLE_UNITS.has(u) || q <= 1 ? u : u + "s";
+  const elide = /^[aeiouyàâäéèêëîïôöùûüh]/i.test(x.item) && !/^haricot/i.test(x.item);
+  return fmtNum(q) + " " + unitLabel + (elide ? " d’" : " de ") + x.item;
+}
+
+function normalizeShopItem(x) {
+  if (x && x.id && x.key !== undefined) return x;
+  const p = parseIngredient((x && (x.name || x.item)) || "");
+  return { id: crypto.randomUUID(), ...p, done: !!(x && x.done) };
+}
+
+shopping = shopping.map(normalizeShopItem);
+sharedShopping = sharedShopping.map(normalizeShopItem);
+
+function getShopList(scope) {
+  return scope === "shared" ? sharedShopping : shopping;
+}
+
+function currentPlan() {
+  return scopes.plan === "shared" ? sharedPlan : plan;
+}
+
+// Ajoute un ingrédient : additionne les quantités si la même ligne existe déjà et n'est pas cochée.
+function addShoppingEntry(scope, parsed) {
+  const list = getShopList(scope);
+  let target = list.find(x => !x.done && x.key === parsed.key);
+
+  if (target) {
+    if (parsed.qty !== null) {
+      target.qty = Math.round(((target.qty ?? 0) + parsed.qty) * 1000) / 1000;
+    }
+    if (parsed.item.length > target.item.length) target.item = parsed.item;
+  } else {
+    target = { id: crypto.randomUUID(), item: parsed.item, qty: parsed.qty, unit: parsed.unit, key: parsed.key, done: false };
+    list.push(target);
+  }
+
+  if (scope === "shared") queueSync(() => pushSharedItem(target));
+  return target;
 }
 
 
@@ -79,6 +221,7 @@ let currentUser = null;
 let householdId = null;
 let syncChain = Promise.resolve();
 let refreshTimer = null;
+let pendingWrites = 0;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = id => UUID_RE.test(String(id));
@@ -140,7 +283,7 @@ async function initializeApp() {
     householdId = memberships[0].household_id;
     console.info("Foyer utilisé :", householdId);
 
-    await runExclusive(refreshRecipes);
+    await runExclusive(refreshAll);
     startLiveSync();
     render();
   } catch (error) {
@@ -200,6 +343,7 @@ function isSampleRecipe(r) {
 // Retourne true si la liste affichée a changé.
 async function refreshRecipes() {
   let remote = await fetchRemoteRecipes();
+  if (pendingWrites > 0) return false; // une écriture est en cours : on ne risque pas de l'écraser
   const remoteIds = new Set(remote.map(r => r.id));
   const known = new Set(loadSyncedIds());
 
@@ -345,9 +489,102 @@ async function deleteRecipeFromSupabase(recipeId) {
   checkSupabaseError(result, "Suppression de la recette");
 }
 
+// ---------- Planning et liste de courses COMMUNS ----------
+async function refreshAll() {
+  const recipesChanged = await refreshRecipes();
+  const sharedChanged = await refreshShared();
+  return recipesChanged || sharedChanged;
+}
+
+async function refreshShared() {
+  if (pendingWrites > 0) return false;
+  let shopRows;
+  let planRows;
+  try {
+    const [shopResult, planResult] = await Promise.all([
+      supabaseClient.from("shared_shopping_items").select("*").eq("household_id", householdId).order("created_at"),
+      supabaseClient.from("shared_meal_plan").select("*").eq("household_id", householdId)
+    ]);
+    shopRows = checkSupabaseError(shopResult, "Lecture de la liste commune") || [];
+    planRows = checkSupabaseError(planResult, "Lecture du planning commun") || [];
+  } catch (error) {
+    console.warn("Listes communes indisponibles :", error);
+    return false;
+  }
+  if (pendingWrites > 0) return false;
+
+  sharedReady = true;
+  const nextShopping = shopRows.map(r => ({
+    id: r.id,
+    key: r.key,
+    item: r.item,
+    qty: r.qty === null || r.qty === undefined ? null : Number(r.qty),
+    unit: r.unit || "",
+    done: !!r.done
+  }));
+  const nextPlan = {};
+  planRows.forEach(r => { if (r.recipe_id) nextPlan[r.day] = r.recipe_id; });
+
+  const changed = JSON.stringify(nextShopping) !== JSON.stringify(sharedShopping)
+    || JSON.stringify(nextPlan) !== JSON.stringify(sharedPlan);
+  sharedShopping = nextShopping;
+  sharedPlan = nextPlan;
+  save();
+  return changed;
+}
+
+async function pushSharedItem(x) {
+  if (!supabaseClient || !householdId) return;
+  const result = await supabaseClient.from("shared_shopping_items").upsert({
+    id: x.id,
+    household_id: householdId,
+    key: x.key,
+    item: x.item,
+    qty: x.qty,
+    unit: x.unit || null,
+    done: !!x.done
+  });
+  checkSupabaseError(result, "Enregistrement de la liste commune");
+}
+
+async function deleteSharedItems(ids) {
+  if (!supabaseClient || !householdId) return;
+  const result = await supabaseClient.from("shared_shopping_items").delete()
+    .in("id", ids).eq("household_id", householdId);
+  checkSupabaseError(result, "Suppression dans la liste commune");
+}
+
+async function clearSharedShopping() {
+  if (!supabaseClient || !householdId) return;
+  const result = await supabaseClient.from("shared_shopping_items").delete().eq("household_id", householdId);
+  checkSupabaseError(result, "Vidage de la liste commune");
+}
+
+async function pushSharedPlanDay(day, recipeId) {
+  if (!supabaseClient || !householdId) return;
+  let result;
+  if (recipeId) {
+    result = await supabaseClient.from("shared_meal_plan").upsert(
+      { household_id: householdId, day, recipe_id: recipeId, updated_at: new Date().toISOString() },
+      { onConflict: "household_id,day" }
+    );
+  } else {
+    result = await supabaseClient.from("shared_meal_plan").delete()
+      .eq("household_id", householdId).eq("day", day);
+  }
+  checkSupabaseError(result, "Enregistrement du planning commun");
+}
+
+async function clearSharedPlan() {
+  if (!supabaseClient || !householdId) return;
+  const result = await supabaseClient.from("shared_meal_plan").delete().eq("household_id", householdId);
+  checkSupabaseError(result, "Vidage du planning commun");
+}
+
 // Pour lancer une opération d'écriture sans collision avec une actualisation.
 function queueSync(task) {
-  return runExclusive(task).catch(showSyncError);
+  pendingWrites++;
+  return runExclusive(task).catch(showSyncError).finally(() => { pendingWrites--; });
 }
 
 // ---------- Actualisation automatique entre les deux téléphones ----------
@@ -361,7 +598,7 @@ async function backgroundRefresh() {
   if (document.hidden) return;
   if (document.querySelector("dialog[open]")) return; // ne pas perturber une saisie en cours
   try {
-    const changed = await runExclusive(refreshRecipes);
+    const changed = await runExclusive(refreshAll);
     if (changed) render();
   } catch (error) {
     console.error("Actualisation impossible :", error);
@@ -381,6 +618,8 @@ function startLiveSync() {
       .on("postgres_changes", { event: "*", schema: "public", table: "recipes" }, () => scheduleRefresh())
       .on("postgres_changes", { event: "*", schema: "public", table: "recipe_ingredients" }, () => scheduleRefresh())
       .on("postgres_changes", { event: "*", schema: "public", table: "recipe_favorites" }, () => scheduleRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "shared_shopping_items" }, () => scheduleRefresh())
+      .on("postgres_changes", { event: "*", schema: "public", table: "shared_meal_plan" }, () => scheduleRefresh())
       .subscribe();
   } catch (error) {
     console.warn("Temps réel indisponible :", error);
@@ -464,14 +703,59 @@ function openRecipe(r = null) {
   $("#recipeDialog").showModal();
 }
 
+const SCOPE_LABELS = {
+  plan: { personal: "Mon planning", shared: "Planning commun" },
+  shop: { personal: "Ma liste", shared: "Liste commune" }
+};
+
+function setScope(kind, scope) {
+  if (scope === "shared" && !sharedReady) {
+    alert("La partie commune n'est pas disponible pour le moment (hors ligne, ou tables Supabase pas encore créées).");
+    return;
+  }
+  scopes[kind] = scope;
+  localStorage.setItem("nc_scopes", JSON.stringify(scopes));
+  render();
+}
+
+function renderScopeSwitches() {
+  if (!document.getElementById("scopeStyle")) {
+    const style = document.createElement("style");
+    style.id = "scopeStyle";
+    style.textContent = ".scopeswitch{display:flex;gap:6px;margin:0 0 12px}"
+      + ".scopeswitch button{flex:1;padding:8px 10px;border:1px solid var(--line,#ddd);border-radius:999px;background:transparent;color:inherit;font:inherit;cursor:pointer}"
+      + ".scopeswitch button.active{background:var(--accent,#2f7d5b);border-color:var(--accent,#2f7d5b);color:#fff}";
+    document.head.appendChild(style);
+  }
+
+  ["plan", "shop"].forEach(kind => {
+    let sw = document.getElementById(kind + "Scope");
+    if (!sw) {
+      const anchor = kind === "plan" ? $("#weekPlan") : $("#shoppingForm");
+      sw = document.createElement("div");
+      sw.id = kind + "Scope";
+      sw.className = "scopeswitch";
+      sw.innerHTML = ["personal", "shared"].map(sc =>
+        `<button type="button" data-scope="${sc}">${SCOPE_LABELS[kind][sc]}</button>`).join("");
+      sw.onclick = e => {
+        const btn = e.target.closest("[data-scope]");
+        if (btn) setScope(kind, btn.dataset.scope);
+      };
+      anchor.insertAdjacentElement("beforebegin", sw);
+    }
+    sw.querySelectorAll("button").forEach(btn => btn.classList.toggle("active", btn.dataset.scope === scopes[kind]));
+  });
+}
+
 function renderPlan() {
+  const p = currentPlan();
   $("#weekPlan").innerHTML = days.map(d => `
     <div class="planrow">
       <b>${d}</b>
       <select data-day="${d}">
         <option value="">Choisir une recette…</option>
         ${recipes.map(r => `
-          <option value="${esc(r.id)}" ${plan[d] === r.id ? "selected" : ""}>
+          <option value="${esc(r.id)}" ${p[d] === r.id ? "selected" : ""}>
             ${esc(r.name)}
           </option>
         `).join("")}
@@ -482,22 +766,23 @@ function renderPlan() {
 }
 
 function renderShopping() {
-  $("#shoppingList").innerHTML = shopping.map((x, i) => `
+  // Les lignes cochées descendent en fin de liste.
+  const sorted = [...getShopList(scopes.shop)].sort((a, b) => Number(a.done) - Number(b.done));
+  const emptyText = scopes.shop === "shared" ? "La liste commune est vide pour le moment." : "Ta liste est vide pour le moment.";
+
+  $("#shoppingList").innerHTML = sorted.map(x => `
     <div class="shoprow ${x.done ? "done" : ""}">
-      <input type="checkbox" data-shop="${i}" ${x.done ? "checked" : ""} style="width:auto">
-      <span>${esc(x.name)}</span>
-      <button data-delshop="${i}">Supprimer</button>
+      <input type="checkbox" data-shop="${esc(x.id)}" ${x.done ? "checked" : ""} style="width:auto">
+      <span>${esc(formatItem(x))}</span>
+      <button data-delshop="${esc(x.id)}">Supprimer</button>
     </div>
-  `).join("") || '<p class="muted">Ta liste est vide pour le moment.</p>';
+  `).join("") || `<p class="muted">${emptyText}</p>`;
+
+  renderScopeSwitches();
 }
 
-function addIngredients(r) {
-  r.ingredients.forEach(name => {
-    if (!shopping.some(x => x.name.toLowerCase() === name.toLowerCase())) {
-      shopping.push({ name, done: false });
-    }
-  });
-
+function addIngredients(r, scope = scopes.shop) {
+  r.ingredients.forEach(text => addShoppingEntry(scope, parseIngredient(text)));
   save();
   render();
 }
@@ -514,7 +799,7 @@ function showDetail(r) {
       <div class="meta">${r.prep} min préparation · ${r.cook} min cuisson · ${r.servings} personnes</div>
       <p class="stars">${stars(r.difficulty)} <span class="meta">Facilité ${r.difficulty}/5</span></p>
 
-      ${r.photo ? `<img class="detailhero" src="${r.photo}" alt="">` : ""}
+      ${r.photo ? `<img class="detailhero" src="${r.photo}" alt="" style="display:block;width:100%;height:auto;max-height:170px;object-fit:cover;border-radius:12px;margin:8px 0">` : ""}
 
       <h3>Ingrédients</h3>
       <p class="muted">
@@ -545,7 +830,7 @@ function showDetail(r) {
       </form>
 
       <div class="detailactions">
-        <button class="primary" id="detailShopping">Ajouter les ingrédients aux courses</button>
+        <button class="primary" id="detailShopping">Ajouter aux courses (${scopes.shop === "shared" ? "liste commune" : "ma liste"})</button>
         <button class="secondary" id="editRecipe">Modifier</button>
         <button class="secondary" id="deleteRecipe">Supprimer</button>
       </div>
@@ -619,7 +904,20 @@ $("#rPhoto").onchange = e => {
 
   if (f) {
     let rd = new FileReader();
-    rd.onload = () => photoData = rd.result;
+    rd.onload = () => {
+      // Réduit la photo (800 px max) pour alléger le stockage et l'affichage.
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, 800 / Math.max(img.width, img.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        photoData = canvas.toDataURL("image/jpeg", 0.8);
+      };
+      img.onerror = () => { photoData = rd.result; };
+      img.src = rd.result;
+    };
     rd.readAsDataURL(f);
   }
 };
@@ -722,10 +1020,18 @@ document.querySelectorAll(".tab").forEach(button => {
   });
 });
 
-// Planning
+// Planning (personnel ou commun)
 $("#weekPlan").onchange = e => {
-  if (e.target.dataset.day) {
-    plan[e.target.dataset.day] = e.target.value;
+  const day = e.target.dataset.day;
+  if (!day) return;
+  const value = e.target.value;
+
+  if (scopes.plan === "shared") {
+    if (value) sharedPlan[day] = value; else delete sharedPlan[day];
+    save();
+    queueSync(() => pushSharedPlanDay(day, value));
+  } else {
+    plan[day] = value;
     save();
   }
 };
@@ -734,25 +1040,32 @@ $("#weekPlan").onclick = e => {
   let b = e.target.closest("[data-planadd]");
 
   if (b) {
-    let r = recipes.find(x => x.id === plan[b.dataset.planadd]);
-    if (r) addIngredients(r);
+    let r = recipes.find(x => x.id === currentPlan()[b.dataset.planadd]);
+    if (r) addIngredients(r, scopes.plan);
   }
 };
 
 $("#clearPlan").onclick = () => {
-  plan = {};
-  save();
+  if (scopes.plan === "shared") {
+    if (!confirm("Vider le planning commun pour vous deux ?")) return;
+    sharedPlan = {};
+    save();
+    queueSync(clearSharedPlan);
+  } else {
+    plan = {};
+    save();
+  }
   renderPlan();
 };
 
-// Liste de courses
+// Liste de courses (personnelle ou commune)
 $("#shoppingForm").onsubmit = e => {
   e.preventDefault();
 
   let v = $("#shoppingInput").value.trim();
 
   if (v) {
-    shopping.push({ name: v, done: false });
+    addShoppingEntry(scopes.shop, parseIngredient(v));
     $("#shoppingInput").value = "";
     save();
     renderShopping();
@@ -763,23 +1076,41 @@ $("#shoppingList").onclick = e => {
   let d = e.target.closest("[data-delshop]");
 
   if (d) {
-    shopping.splice(+d.dataset.delshop, 1);
-    save();
-    renderShopping();
+    const list = getShopList(scopes.shop);
+    const i = list.findIndex(x => x.id === d.dataset.delshop);
+
+    if (i >= 0) {
+      const [removed] = list.splice(i, 1);
+      save();
+      if (scopes.shop === "shared") queueSync(() => deleteSharedItems([removed.id]));
+      renderShopping();
+    }
   }
 };
 
 $("#shoppingList").onchange = e => {
   if (e.target.dataset.shop !== undefined) {
-    shopping[+e.target.dataset.shop].done = e.target.checked;
-    save();
-    renderShopping();
+    const x = getShopList(scopes.shop).find(i => i.id === e.target.dataset.shop);
+
+    if (x) {
+      x.done = e.target.checked;
+      save();
+      if (scopes.shop === "shared") queueSync(() => pushSharedItem(x));
+      renderShopping();
+    }
   }
 };
 
 $("#clearShopping").onclick = () => {
-  shopping = [];
-  save();
+  if (scopes.shop === "shared") {
+    if (!confirm("Vider la liste commune pour vous deux ?")) return;
+    sharedShopping = [];
+    save();
+    queueSync(clearSharedShopping);
+  } else {
+    shopping = [];
+    save();
+  }
   renderShopping();
 };
 
@@ -812,7 +1143,7 @@ $("#importData").onchange = e => {
       if (!Array.isArray(d.recipes)) throw Error();
 
       recipes = d.recipes;
-      shopping = d.shopping || [];
+      shopping = (d.shopping || []).map(normalizeShopItem);
       plan = d.plan || {};
 
       save();
