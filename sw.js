@@ -1,4 +1,4 @@
-const CACHE = "notre-cuisine-v2";
+const CACHE = "notre-cuisine-v3";
 
 self.addEventListener("install", event => {
 event.waitUntil(
