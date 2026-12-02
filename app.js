@@ -1,4 +1,3 @@
-
 const $ = s => document.querySelector(s);
 
 const days = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"];
@@ -72,6 +71,255 @@ function save() {
   localStorage.setItem("nc_shopping", JSON.stringify(shopping));
   localStorage.setItem("nc_plan", JSON.stringify(plan));
 }
+
+
+// ===================== SYNCHRONISATION SUPABASE DES RECETTES =====================
+let supabaseClient = null;
+let currentUser = null;
+let householdId = null;
+
+function checkSupabaseError(result, action) {
+  if (result.error) {
+    console.error(action, result.error);
+    throw result.error;
+  }
+  return result.data;
+}
+
+function showSyncError(error) {
+  console.error("Erreur de synchronisation :", error);
+  alert("La synchronisation avec Supabase a échoué. Vérifie ta connexion puis actualise la page. Détail : " + (error?.message || "erreur inconnue"));
+}
+
+async function initializeApp() {
+  try {
+    if (!window.notreCuisineReady || !window.notreCuisineSupabase) {
+      throw new Error("Supabase n'est pas initialisé. Vérifie l'ordre des scripts dans index.html.");
+    }
+
+    await window.notreCuisineReady;
+    supabaseClient = window.notreCuisineSupabase;
+
+    const sessionResult = await supabaseClient.auth.getSession();
+    checkSupabaseError(sessionResult, "Lecture de la session");
+    currentUser = sessionResult.data.session?.user;
+
+    if (!currentUser) {
+      throw new Error("Aucun utilisateur connecté.");
+    }
+
+    const membershipResult = await supabaseClient
+      .from("household_members")
+      .select("household_id")
+      .eq("user_id", currentUser.id)
+      .limit(1);
+    const memberships = checkSupabaseError(membershipResult, "Lecture du foyer");
+
+    if (!memberships || !memberships.length) {
+      throw new Error("Aucun foyer associé à ce compte.");
+    }
+
+    householdId = memberships[0].household_id;
+
+    const remoteResult = await supabaseClient
+      .from("recipes")
+      .select("*")
+      .eq("household_id", householdId)
+      .order("created_at", { ascending: true });
+    const remoteRecipes = checkSupabaseError(remoteResult, "Lecture des recettes");
+
+    if (!remoteRecipes.length) {
+      await migrateLocalRecipes();
+    } else {
+      await loadRemoteRecipes(remoteRecipes);
+    }
+
+    render();
+  } catch (error) {
+    showSyncError(error);
+    // L'application reste affichable avec les données locales en cas d'échec.
+    render();
+  }
+}
+
+async function migrateLocalRecipes() {
+  const localRecipes = [...recipes];
+  const migrated = [];
+
+  for (const oldRecipe of localRecipes) {
+    const id = crypto.randomUUID();
+    const payload = {
+      id,
+      household_id: householdId,
+      created_by: currentUser.id,
+      name: oldRecipe.name,
+      category: oldRecipe.category || "Plat",
+      description: oldRecipe.steps || "",
+      prep_minutes: Number(oldRecipe.prep) || 0,
+      cook_minutes: Number(oldRecipe.cook) || 0,
+      servings: Number(oldRecipe.servings) || 1,
+      difficulty: Number(oldRecipe.difficulty) || 3,
+      source_url: oldRecipe.url || null
+    };
+
+    const inserted = await supabaseClient.from("recipes").insert(payload).select("*").single();
+    checkSupabaseError(inserted, "Migration d'une recette");
+
+    if (oldRecipe.ingredients?.length) {
+      const ingredientRows = oldRecipe.ingredients.map((name, position) => ({
+        recipe_id: id,
+        ingredient_name: name,
+        position
+      }));
+      const ingredientInsert = await supabaseClient.from("recipe_ingredients").insert(ingredientRows);
+      checkSupabaseError(ingredientInsert, "Migration des ingrédients");
+    }
+
+    if (oldRecipe.favorite) {
+      const favoriteInsert = await supabaseClient.from("recipe_favorites").insert({
+        recipe_id: id,
+        user_id: currentUser.id
+      });
+      checkSupabaseError(favoriteInsert, "Migration des favoris");
+    }
+
+    if (oldRecipe.notes?.length) {
+      const noteRows = oldRecipe.notes.map(note => ({
+        recipe_id: id,
+        user_id: currentUser.id,
+        note,
+        rating: null
+      }));
+      const noteInsert = await supabaseClient.from("recipe_notes").insert(noteRows);
+      checkSupabaseError(noteInsert, "Migration des notes");
+    }
+
+    migrated.push({
+      ...oldRecipe,
+      id,
+      photo: ""
+    });
+  }
+
+  recipes = migrated;
+  save();
+}
+
+async function loadRemoteRecipes(rows) {
+  const ids = rows.map(row => row.id);
+  let ingredients = [];
+  let favorites = [];
+  let notes = [];
+
+  if (ids.length) {
+    const [ingredientResult, favoriteResult, noteResult] = await Promise.all([
+      supabaseClient.from("recipe_ingredients").select("*").in("recipe_id", ids).order("position"),
+      supabaseClient.from("recipe_favorites").select("recipe_id").in("recipe_id", ids).eq("user_id", currentUser.id),
+      supabaseClient.from("recipe_notes").select("recipe_id,note").in("recipe_id", ids).eq("user_id", currentUser.id).order("created_at")
+    ]);
+
+    ingredients = checkSupabaseError(ingredientResult, "Lecture des ingrédients") || [];
+    favorites = checkSupabaseError(favoriteResult, "Lecture des favoris") || [];
+    notes = checkSupabaseError(noteResult, "Lecture des notes") || [];
+  }
+
+  recipes = rows.map(row => ({
+    id: row.id,
+    name: row.name || "",
+    category: row.category || "Plat",
+    servings: row.servings || 1,
+    prep: row.prep_minutes || 0,
+    cook: row.cook_minutes || 0,
+    difficulty: row.difficulty || 3,
+    ingredients: ingredients.filter(item => item.recipe_id === row.id).map(item => item.ingredient_name),
+    steps: row.description || "",
+    favorite: favorites.some(item => item.recipe_id === row.id),
+    notes: notes.filter(item => item.recipe_id === row.id).map(item => item.note),
+    url: row.source_url || "",
+    // Les photos restent locales à ce stade : elles ne sont pas encore stockées dans Supabase.
+    photo: ""
+  }));
+
+  save();
+}
+
+async function syncRecipeToSupabase(recipe, isNew) {
+  if (!supabaseClient || !currentUser || !householdId) return;
+
+  const payload = {
+    name: recipe.name,
+    category: recipe.category,
+    description: recipe.steps || "",
+    prep_minutes: Number(recipe.prep) || 0,
+    cook_minutes: Number(recipe.cook) || 0,
+    servings: Number(recipe.servings) || 1,
+    difficulty: Number(recipe.difficulty) || 3,
+    source_url: recipe.url || null,
+    updated_at: new Date().toISOString()
+  };
+
+  let result;
+  if (isNew) {
+    result = await supabaseClient.from("recipes").insert({
+      ...payload,
+      id: recipe.id,
+      household_id: householdId,
+      created_by: currentUser.id
+    });
+  } else {
+    result = await supabaseClient.from("recipes").update(payload)
+      .eq("id", recipe.id).eq("household_id", householdId);
+  }
+  checkSupabaseError(result, "Enregistrement de la recette");
+
+  const deleteIngredients = await supabaseClient.from("recipe_ingredients")
+    .delete().eq("recipe_id", recipe.id);
+  checkSupabaseError(deleteIngredients, "Mise à jour des ingrédients");
+
+  if (recipe.ingredients?.length) {
+    const ingredientRows = recipe.ingredients.map((name, position) => ({
+      recipe_id: recipe.id,
+      ingredient_name: name,
+      position
+    }));
+    const insertIngredients = await supabaseClient.from("recipe_ingredients").insert(ingredientRows);
+    checkSupabaseError(insertIngredients, "Enregistrement des ingrédients");
+  }
+}
+
+async function syncFavoriteToSupabase(recipe) {
+  if (!supabaseClient || !currentUser) return;
+  if (recipe.favorite) {
+    const result = await supabaseClient.from("recipe_favorites").insert({
+      recipe_id: recipe.id,
+      user_id: currentUser.id
+    });
+    checkSupabaseError(result, "Enregistrement du favori");
+  } else {
+    const result = await supabaseClient.from("recipe_favorites").delete()
+      .eq("recipe_id", recipe.id).eq("user_id", currentUser.id);
+    checkSupabaseError(result, "Suppression du favori");
+  }
+}
+
+async function addNoteToSupabase(recipe, note) {
+  if (!supabaseClient || !currentUser) return;
+  const result = await supabaseClient.from("recipe_notes").insert({
+    recipe_id: recipe.id,
+    user_id: currentUser.id,
+    note,
+    rating: null
+  });
+  checkSupabaseError(result, "Enregistrement de la note");
+}
+
+async function deleteRecipeFromSupabase(recipeId) {
+  if (!supabaseClient) return;
+  const result = await supabaseClient.from("recipes").delete()
+    .eq("id", recipeId).eq("household_id", householdId);
+  checkSupabaseError(result, "Suppression de la recette");
+}
+// =================== FIN SYNCHRONISATION SUPABASE DES RECETTES ===================
 
 function esc(s = "") {
   return String(s).replace(/[&<>"']/g, c => ({
@@ -264,6 +512,7 @@ function showDetail(r) {
     if (confirm("Supprimer cette recette ?")) {
       recipes = recipes.filter(x => x.id !== r.id);
       save();
+      deleteRecipeFromSupabase(r.id).catch(showSyncError);
       $("#detailDialog").close();
       render();
     }
@@ -277,6 +526,7 @@ function showDetail(r) {
       r.notes = r.notes || [];
       r.notes.push(v);
       save();
+      addNoteToSupabase(r, v).catch(showSyncError);
       showDetail(r);
     }
   };
@@ -314,7 +564,7 @@ $("#recipeForm").onsubmit = e => {
   let previous = editing ? recipes.find(x => x.id === editing) : null;
 
   let r = {
-    id: editing || "r" + Date.now(),
+    id: editing || crypto.randomUUID(),
     name: $("#rName").value.trim(),
     category: $("#rCategory").value,
     servings: +$("#rServings").value,
@@ -336,6 +586,7 @@ $("#recipeForm").onsubmit = e => {
   }
 
   save();
+  syncRecipeToSupabase(r, !previous).catch(showSyncError);
   $("#recipeDialog").close();
   render();
 };
@@ -374,6 +625,7 @@ $("#recipeGrid").onclick = e => {
     if (r) {
       r.favorite = !r.favorite;
       save();
+      syncFavoriteToSupabase(r).catch(showSyncError);
       render();
     }
 
@@ -516,4 +768,4 @@ if ("serviceWorker" in navigator) {
 }
 
 // Affichage initial
-render();
+initializeApp();
