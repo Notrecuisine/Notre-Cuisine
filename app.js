@@ -292,7 +292,36 @@ async function initializeApp() {
     render();
   }
 }
+async function uploadRecipePhoto(recipe) {
+  if (!recipe.photo || !recipe.photo.startsWith("data:image/")) {
+    return recipe.photo || "";
+  }
 
+  const path = `${householdId}/${recipe.id}.jpg`;
+
+  try {
+    const response = await fetch(recipe.photo);
+    const blob = await response.blob();
+
+    const uploadResult = await supabaseClient.storage
+      .from("recipe-photos")
+      .upload(path, blob, {
+        contentType: "image/jpeg",
+        upsert: true
+      });
+
+    checkSupabaseError(uploadResult, "Envoi de la photo");
+
+    const { data } = supabaseClient.storage
+      .from("recipe-photos")
+      .getPublicUrl(path);
+
+    return data.publicUrl;
+  } catch (error) {
+    console.error("Erreur d'envoi de la photo :", error);
+    throw error;
+  }
+}
 async function fetchRemoteRecipes() {
   const remoteResult = await supabaseClient
     .from("recipes")
@@ -331,7 +360,9 @@ async function fetchRemoteRecipes() {
     favorite: favorites.some(item => item.recipe_id === row.id),
     notes: notes.filter(item => item.recipe_id === row.id).map(item => item.note),
     url: row.source_url || "",
-    photo: ""
+    photo: supabaseClient.storage
+  .from("recipe-photos")
+  .getPublicUrl(`${householdId}/${row.id}.jpg`).data.publicUrl
   }));
 }
 
@@ -369,7 +400,7 @@ async function refreshRecipes() {
 
   // Les photos restent locales à ce stade : on garde celles de cet appareil.
   const photos = new Map(recipes.map(r => [r.id, r.photo]));
-  const next = remote.map(r => ({ ...r, photo: photos.get(r.id) || "" }));
+  const next = remote.map(r => ({   ...r,   photo: photos.get(r.id)?.startsWith("data:image/")     ? photos.get(r.id)     : r.photo || photos.get(r.id) || "" }));
 
   const changed = JSON.stringify(next) !== JSON.stringify(recipes);
   recipes = next;
@@ -403,7 +434,11 @@ async function pushNewRecipe(recipe) {
 
 async function syncRecipeToSupabase(recipe, isNew) {
   if (!supabaseClient || !currentUser || !householdId) return;
-
+if (recipe.photo && recipe.photo.startsWith("data:image/")) {
+  const photoUrl = await uploadRecipePhoto(recipe);
+  recipe.photo = photoUrl;
+  save();
+}
   const payload = {
     name: recipe.name,
     category: recipe.category,
