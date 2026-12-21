@@ -293,6 +293,45 @@ async function initializeApp() {
   }
 }
 
+// Envoie une photo locale dans Supabase Storage et retourne son URL publique.
+// Si la photo est déjà une URL, on la conserve telle quelle.
+async function uploadRecipePhoto(recipe) {
+  if (!recipe.photo || !recipe.photo.startsWith("data:image/")) {
+    return recipe.photo || "";
+  }
+
+  if (!supabaseClient || !householdId || !recipe.id) {
+    throw new Error("Impossible d'envoyer la photo : Supabase n'est pas prêt.");
+  }
+
+  const response = await fetch(recipe.photo);
+  const blob = await response.blob();
+  const mimeType = blob.type || "image/jpeg";
+  const extension = mimeType === "image/png" ? "png"
+    : mimeType === "image/webp" ? "webp"
+    : mimeType === "image/gif" ? "gif"
+    : "jpg";
+  const path = `${householdId}/${recipe.id}.${extension}`;
+
+  const uploadResult = await supabaseClient.storage
+    .from("recipe-photos")
+    .upload(path, blob, {
+      cacheControl: "0",
+      contentType: mimeType,
+      upsert: true
+    });
+  checkSupabaseError(uploadResult, "Envoi de la photo");
+
+  const publicResult = supabaseClient.storage
+    .from("recipe-photos")
+    .getPublicUrl(path);
+
+  // Le paramètre évite que le navigateur conserve l'ancienne image en cache
+  // lorsqu'une photo est remplacée sur le même chemin.
+  recipe.photo = `${publicResult.data.publicUrl}?v=${Date.now()}`;
+  return recipe.photo;
+}
+
 async function fetchRemoteRecipes() {
   const remoteResult = await supabaseClient
     .from("recipes")
@@ -331,7 +370,7 @@ async function fetchRemoteRecipes() {
     favorite: favorites.some(item => item.recipe_id === row.id),
     notes: notes.filter(item => item.recipe_id === row.id).map(item => item.note),
     url: row.source_url || "",
-    photo: ""
+    photo: row.photo_url || ""
   }));
 }
 
@@ -367,9 +406,33 @@ async function refreshRecipes() {
     remote = await fetchRemoteRecipes();
   }
 
-  // Les photos restent locales à ce stade : on garde celles de cet appareil.
-  const photos = new Map(recipes.map(r => [r.id, r.photo]));
-  const next = remote.map(r => ({ ...r, photo: photos.get(r.id) || "" }));
+  // La photo distante est prioritaire. Si une ancienne photo est encore
+  // stockée en base64 sur cet appareil, on la migre vers Supabase Storage.
+  const localPhotos = new Map(recipes.map(r => [r.id, r.photo]));
+  const next = remote.map(r => ({
+    ...r,
+    photo: r.photo || localPhotos.get(r.id) || ""
+  }));
+
+  for (const recipe of next) {
+    if (recipe.photo && recipe.photo.startsWith("data:image/")) {
+      try {
+        const photoUrl = await uploadRecipePhoto(recipe);
+        const photoUpdate = await supabaseClient.from("recipes")
+          .update({ photo_url: photoUrl, updated_at: new Date().toISOString() })
+          .eq("id", recipe.id)
+          .eq("household_id", householdId)
+          .select("id");
+        const updatedRows = checkSupabaseError(photoUpdate, "Enregistrement de la photo");
+        if (!updatedRows || !updatedRows.length) {
+          throw new Error("La photo a été envoyée, mais son URL n'a pas pu être enregistrée dans la recette.");
+        }
+      } catch (error) {
+        console.warn("Migration de la photo impossible pour :", recipe.name, error);
+        // On conserve la photo locale : elle ne sera pas perdue si l'envoi échoue.
+      }
+    }
+  }
 
   const changed = JSON.stringify(next) !== JSON.stringify(recipes);
   recipes = next;
@@ -404,8 +467,13 @@ async function pushNewRecipe(recipe) {
 async function syncRecipeToSupabase(recipe, isNew) {
   if (!supabaseClient || !currentUser || !householdId) return;
 
+  // Si la photo est encore en base64, on l'envoie d'abord dans Storage.
+  // Si c'est déjà une URL publique, la fonction la conserve.
+  const photoUrl = await uploadRecipePhoto(recipe);
+
   const payload = {
     name: recipe.name,
+    photo_url: photoUrl || null,
     category: recipe.category,
     description: recipe.steps || "",
     prep_minutes: Number(recipe.prep) || 0,
@@ -454,6 +522,9 @@ async function syncRecipeToSupabase(recipe, isNew) {
     const insertIngredients = await supabaseClient.from("recipe_ingredients").insert(ingredientRows);
     checkSupabaseError(insertIngredients, "Enregistrement des ingrédients");
   }
+
+  // La version locale garde désormais l'URL, et non le gros contenu base64.
+  save();
 }
 
 async function syncFavoriteToSupabase(recipe) {
