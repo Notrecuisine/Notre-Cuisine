@@ -16,7 +16,7 @@ const starter = [
     favorite: true,
     notes: [],
     url: "",
-    photo: row.photo_url || ""
+    photo: ""
   },
   {
     id: "demo2",
@@ -31,7 +31,7 @@ const starter = [
     favorite: false,
     notes: [],
     url: "",
-    photo: row.photo_url || ""
+    photo: ""
   },
   {
     id: "demo3",
@@ -46,7 +46,7 @@ const starter = [
     favorite: true,
     notes: [],
     url: "",
-    photo: row.photo_url || ""
+    photo: ""
   }
 ];
 
@@ -294,44 +294,6 @@ async function initializeApp() {
 }
 
 async function fetchRemoteRecipes() {
-  async function uploadRecipePhoto(recipe) {
-  if (!recipe.photo || !recipe.photo.startsWith("data:image/")) {
-    return recipe.photo || "";
-  }
-
-  if (!supabaseClient || !householdId || !recipe.id) {
-    throw new Error("Supabase n'est pas prêt pour envoyer la photo.");
-  }
-
-  const response = await fetch(recipe.photo);
-  const blob = await response.blob();
-  const mimeType = blob.type || "image/jpeg";
-
-  const extension = mimeType === "image/png" ? "png"
-    : mimeType === "image/webp" ? "webp"
-    : mimeType === "image/gif" ? "gif"
-    : "jpg";
-
-  const path = `${householdId}/${recipe.id}.${extension}`;
-
-  const uploadResult = await supabaseClient.storage
-    .from("recipe-photos")
-    .upload(path, blob, {
-      cacheControl: "0",
-      contentType: mimeType,
-      upsert: true
-    });
-
-  checkSupabaseError(uploadResult, "Envoi de la photo");
-
-  const publicResult = supabaseClient.storage
-    .from("recipe-photos")
-    .getPublicUrl(path);
-
-  recipe.photo = `${publicResult.data.publicUrl}?v=${Date.now()}`;
-
-  return recipe.photo;
-}
   const remoteResult = await supabaseClient
     .from("recipes")
     .select("*")
@@ -369,7 +331,7 @@ async function fetchRemoteRecipes() {
     favorite: favorites.some(item => item.recipe_id === row.id),
     notes: notes.filter(item => item.recipe_id === row.id).map(item => item.note),
     url: row.source_url || "",
-    photo: row.photo_url || ""
+    photo: ""
   }));
 }
 
@@ -407,7 +369,7 @@ async function refreshRecipes() {
 
   // Les photos restent locales à ce stade : on garde celles de cet appareil.
   const photos = new Map(recipes.map(r => [r.id, r.photo]));
-  const next = remote.map(r => ({   ...r,   photo: r.photo || photos.get(r.id) || "" }));
+  const next = remote.map(r => ({ ...r, photo: photos.get(r.id) || "" }));
 
   const changed = JSON.stringify(next) !== JSON.stringify(recipes);
   recipes = next;
@@ -441,7 +403,7 @@ async function pushNewRecipe(recipe) {
 
 async function syncRecipeToSupabase(recipe, isNew) {
   if (!supabaseClient || !currentUser || !householdId) return;
-const photoUrl = await uploadRecipePhoto(recipe);
+
   const payload = {
     name: recipe.name,
     category: recipe.category,
@@ -451,7 +413,6 @@ const photoUrl = await uploadRecipePhoto(recipe);
     servings: Number(recipe.servings) || 1,
     difficulty: Number(recipe.difficulty) || 3,
     source_url: recipe.url || null,
-    photo_url: photoUrl || null,
     updated_at: new Date().toISOString()
   };
 
