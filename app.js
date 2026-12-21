@@ -847,10 +847,10 @@ function showDetail(r) {
         ${r.ingredients.map(x => `<li>${esc(x)}</li>`).join("")}
       </ul>
 
-      <h3>Préparation</h3>
-      <ol>
-        ${(r.steps || "Étapes à compléter.").split("\n").map(x => `<li>${esc(x)}</li>`).join("")}
-      </ol>
+   <h3>Préparation</h3>
+<div>
+  ${(r.steps || "Étapes à compléter.").split("\n").map(x => `<p>${esc(x)}</p>`).join("")}
+</div>
 
       ${r.url ? `<p><a href="${esc(r.url)}" target="_blank" rel="noopener">Voir la recette d’origine ↗</a></p>` : ""}
 
